@@ -35,14 +35,43 @@ def _cmd_predict(args) -> int:
     return 0
 
 
+def _parse_sites(raw: Optional[str]) -> Optional[List[int]]:
+    """``--sites 39,41,54`` is 1-based (biologist convention) -> 0-based indices."""
+    if not raw:
+        return None
+    sites = [int(tok) for tok in raw.replace(" ", "").split(",") if tok]
+    bad = [s for s in sites if s < 1]
+    if bad:
+        raise SystemExit(f"--sites is 1-based; got {bad}")
+    return [s - 1 for s in sites]
+
+
+def _parse_region(raw: Optional[str]):
+    """``--region 100-150`` is 1-based inclusive -> 0-based half-open."""
+    if not raw:
+        return None
+    try:
+        start, stop = (int(x) for x in raw.replace(" ", "").split("-", 1))
+    except ValueError:
+        raise SystemExit("--region must look like START-STOP (1-based, inclusive)")
+    if start < 1 or stop < start:
+        raise SystemExit(f"--region {raw} is not a valid 1-based inclusive range")
+    return (start - 1, stop)
+
+
 def _cmd_embed(args) -> int:
     from .embeddings.extract import extract_from_csv
 
-    path, n_new, n_cached = extract_from_csv(
+    paths, n_new, n_cached = extract_from_csv(
         plm_name=args.plm, input_csv=args.input_csv, seq_col=args.seq_col,
         output_npz=args.output_npz, batch_size=args.batch_size, force_cpu=args.cpu,
+        poolings=args.pooling, wt_sequence=args.wt_sequence, layer=args.layer,
+        sites=_parse_sites(args.sites), window=args.window,
+        region=_parse_region(args.region), lse_tau=args.lse_tau,
     )
-    print(f"Wrote {path}: {n_new} computed, {n_cached} reused from cache")
+    print(f"{n_new} computed, {n_cached} reused from cache")
+    for path in paths:
+        print(f"Wrote {path}")
     return 0
 
 
@@ -56,12 +85,19 @@ def _cmd_gui(args) -> int:
 
 
 def _cmd_list(args) -> int:
+    from .embeddings.extract import POOLERS
     from .registry import available_models, available_plms, MODEL_REGISTRY, PLM_REGISTRY
 
     print("Models (available):", ", ".join(available_models()))
     print("Models (all):", ", ".join(MODEL_REGISTRY))
     print("pLMs (available):", ", ".join(available_plms()))
     print("pLMs (all):", ", ".join(PLM_REGISTRY))
+    print("\nPoolings:")
+    for name, spec in POOLERS.items():
+        needs = [n for n, on in (("wt", spec.needs_wt), ("cls", spec.needs_cls),
+                                 ("sites", spec.needs_sites), ("region", spec.needs_region)) if on]
+        suffix = f"  [needs: {', '.join(needs)}]" if needs else ""
+        print(f"  {name:<12} {spec.doc.splitlines()[0] if spec.doc else ''}{suffix}")
     return 0
 
 
@@ -90,6 +126,17 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--output-npz", required=True)
     pe.add_argument("--batch-size", type=int, default=8)
     pe.add_argument("--cpu", action="store_true")
+    pe.add_argument(
+        "--pooling", default="mean",
+        help="comma-separated pooling names (see `list`). More than one writes "
+             "<output>__<pooling>.npz per variant from a single forward pass.",
+    )
+    pe.add_argument("--wt-sequence", help="required by mutpos/mutdelta/mutglobal/window/sitedelta")
+    pe.add_argument("--layer", type=int, default=-1, help="hidden layer to pool (-1 = last)")
+    pe.add_argument("--sites", help="1-based positions for sitecat/sitedelta, e.g. 39,41,54")
+    pe.add_argument("--window", type=int, default=5, help="+/- window around mutated sites")
+    pe.add_argument("--region", help="1-based inclusive range for the region pooling, e.g. 100-150")
+    pe.add_argument("--lse-tau", type=float, default=1.0, help="temperature for lse pooling")
     pe.set_defaults(func=_cmd_embed)
 
     pg = sub.add_parser("gui", help="Launch the Streamlit GUI")

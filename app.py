@@ -110,9 +110,42 @@ with tabs[0]:
         format_func=lambda n: plm_labels[n],
         key="embed_plm_select",
     )
+    from plm_regressor.embeddings.extract import POOLERS as _POOLERS
+
     with st.expander("Advanced options"):
         embed_batch = st.number_input("Batch size", 1, 64, 8, key="embed_batch")
         embed_cpu = st.checkbox("Force CPU (slower but works without a GPU)", value=False, key="embed_cpu")
+        embed_layer = st.number_input(
+            "Hidden layer to pool (-1 = last)", -1, 60, -1, key="embed_layer",
+            help="Middle layers often carry more task signal than the final one. "
+                 "Extract a few and let the model search pick.",
+        )
+        st.markdown("**Pooling** — how per-residue states collapse to one vector per sequence.")
+        embed_poolings = st.multiselect(
+            "Pooling variants (each writes its own .npz — add them all as feature sources "
+            "and let the search choose)",
+            list(_POOLERS), default=["mean"], key="embed_poolings",
+            format_func=lambda n: f"{n} — {(_POOLERS[n].doc.splitlines() or [''])[0]}",
+        )
+        _needs_wt = [n for n in embed_poolings if _POOLERS[n].needs_wt]
+        _needs_sites = [n for n in embed_poolings if _POOLERS[n].needs_sites]
+        _needs_region = [n for n in embed_poolings if _POOLERS[n].needs_region]
+        embed_wt = st.text_area(
+            "Wild-type sequence" + (f"  (required by: {', '.join(_needs_wt)})" if _needs_wt else " (optional)"),
+            value="", height=68, key="embed_wt",
+        ).strip() or None
+        embed_sites_raw = st.text_input(
+            "Fixed positions, 1-based, comma separated"
+            + (f"  (required by: {', '.join(_needs_sites)})" if _needs_sites else ""),
+            value="", key="embed_sites",
+        )
+        ew1, ew2 = st.columns(2)
+        embed_window = ew1.number_input("Window +/- around mutated sites", 0, 100, 5, key="embed_window")
+        embed_region_raw = ew2.text_input(
+            "Region START-STOP, 1-based inclusive"
+            + (f"  (required by: {', '.join(_needs_region)})" if _needs_region else ""),
+            value="", key="embed_region",
+        )
 
     embed_out_npz = WORKSPACE / f"{embed_plm}.npz"
     if st.button("Generate embeddings", type="primary", key="embed_run"):
@@ -120,31 +153,56 @@ with tabs[0]:
             st.error("Upload a CSV file first.")
         elif not embed_cols or embed_seq_col not in embed_cols:
             st.error("Select a valid sequence column.")
+        elif not embed_poolings:
+            st.error("Pick at least one pooling.")
         else:
             from plm_regressor.embeddings.extract import extract_from_csv
 
+            def _sites(raw):
+                vals = [int(t) for t in raw.replace(" ", "").split(",") if t]
+                return [v - 1 for v in vals] if vals else None
+
+            def _region(raw):
+                if not raw.strip():
+                    return None
+                a, b = (int(x) for x in raw.replace(" ", "").split("-", 1))
+                return (a - 1, b)
+
             with st.spinner(f"Running {embed_plm} — first run downloads the model weights (~minutes)…"):
                 try:
-                    out_path, n_new, n_cached = extract_from_csv(
+                    out_paths, n_new, n_cached = extract_from_csv(
                         embed_plm, str(embed_csv_path), embed_seq_col,
                         str(embed_out_npz), batch_size=embed_batch, force_cpu=embed_cpu,
+                        poolings=embed_poolings, wt_sequence=embed_wt, layer=int(embed_layer),
+                        sites=_sites(embed_sites_raw), window=int(embed_window),
+                        region=_region(embed_region_raw),
                     )
-                    st.success(f"Done! {n_new} embeddings computed, {n_cached} reused from cache.")
-                    ss["embed_ready_npz"] = str(out_path)
+                    st.success(
+                        f"Done! {n_new} sequences embedded, {n_cached} reused from cache. "
+                        f"Wrote {len(out_paths)} bank(s)."
+                    )
+                    ss["embed_ready_npz"] = [str(p) for p in out_paths]
                 except Exception as exc:
                     st.error(f"Extraction failed: {exc}")
 
-    if ss.get("embed_ready_npz") and Path(ss["embed_ready_npz"]).exists():
-        npz_bytes = Path(ss["embed_ready_npz"]).read_bytes()
+    _ready = ss.get("embed_ready_npz") or []
+    if isinstance(_ready, str):          # tolerate state written by an older session
+        _ready = [_ready]
+    for _p in [Path(p) for p in _ready if Path(p).exists()]:
         st.download_button(
-            f"Download {embed_plm}.npz",
-            npz_bytes,
-            file_name=f"{embed_plm}.npz",
+            f"Download {_p.name}",
+            _p.read_bytes(),
+            file_name=_p.name,
             mime="application/octet-stream",
+            key=f"dl_{_p.name}",
         )
+    if _ready:
+        _names = ", ".join(f"`{Path(p).stem}`" for p in _ready)
         st.info(
-            f"To use in training: put `{embed_plm}.npz` in your embedding directory "
-            f"(default: `embeddings/`) and select `{embed_plm}` as a feature source in Tab 2."
+            "To use in training: put the .npz file(s) in your embedding directory "
+            f"(default: `embeddings/`) and select {_names} as feature sources in Tab 2. "
+            "With several pooling variants selected, the Optuna search compares them — "
+            "and their combinations — for you."
         )
 
 # --------------------------------------------------------------------------- #
